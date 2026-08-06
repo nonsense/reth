@@ -50,6 +50,7 @@ use reth_network_api::{
     test_utils::PeersHandle,
     EthProtocolInfo, NetworkEvent, NetworkStatus, PeerInfo, PeerRequest,
 };
+use reth_network_p2p::sync::SyncStateProvider;
 use reth_network_peers::{NodeRecord, PeerId};
 use reth_network_types::ReputationChangeKind;
 use reth_storage_api::BlockNumReader;
@@ -905,6 +906,12 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     ?error,
                     "Session disconnected"
                 );
+
+                // While syncing, the node is downloading data from its peers: without any
+                // connected peer the sync cannot make progress.
+                if total_active == 0 && self.handle.is_syncing() {
+                    warn!(target: "net", ?peer_id, ?error, "All peers disconnected while the node is syncing");
+                }
 
                 // Capture direction before state is reset to Idle
                 let is_inbound = self.swarm.peers().is_inbound_peer(&peer_id);

@@ -118,10 +118,10 @@ pub struct DebugArgs {
     #[arg(long = "ethstats", help_heading = "Debug")]
     pub ethstats: Option<String>,
 
-    /// Set the node to idle state when the backfill is not running.
+    /// Set the node to idle state on startup when no backfill is required.
     ///
-    /// This makes the `eth_syncing` RPC return "Idle" when the node has just started or finished
-    /// the backfill, but did not yet receive any new blocks.
+    /// This makes the `eth_syncing` RPC return "Idle" when the node has just started and does
+    /// not need to run a backfill, but did not yet receive any new blocks.
     #[arg(long = "debug.startup-sync-state-idle", help_heading = "Debug")]
     pub startup_sync_state_idle: bool,
 }

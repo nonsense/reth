@@ -346,9 +346,13 @@ impl EngineNodeLauncher {
                                     debug!(target: "reth::cli", "Terminating after initial backfill");
                                     break
                                 }
-                                if startup_sync_state_idle {
-                                    network_handle.update_sync_state(SyncState::Idle);
-                                }
+                                // If the node is still behind, the engine re-evaluates against
+                                // the latest fork choice state and re-triggers backfill or live
+                                // sync, marking the network as syncing again. Until then the
+                                // network must return to idle: staying "syncing" after an
+                                // unproductive backfill suppresses transaction gossip
+                                // indefinitely.
+                                network_handle.update_sync_state(SyncState::Idle);
                             }
                             ChainEvent::BackfillSyncStarted => {
                                 network_handle.update_sync_state(SyncState::Syncing);
