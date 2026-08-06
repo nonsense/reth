@@ -82,6 +82,14 @@ pub enum StageError {
     /// Download channel closed
     #[error("download channel closed")]
     ChannelClosed,
+    /// The stage made no progress towards becoming ready for execution, e.g. because no peer
+    /// can currently serve the data it is waiting on.
+    ///
+    /// This error is recoverable: the pipeline retries the stage, and ends the current
+    /// pipeline run with no progress once the stage keeps stalling beyond the pipeline's
+    /// readiness timeout, returning control to the caller for re-targeting.
+    #[error("stage stalled while waiting to become ready: {0}")]
+    Stalled(String),
     /// The stage encountered a database integrity error.
     #[error("database integrity error occurred: {0}")]
     DatabaseIntegrity(#[from] ProviderError),

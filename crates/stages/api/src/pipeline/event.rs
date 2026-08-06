@@ -64,6 +64,12 @@ pub enum PipelineEvent {
         /// The stage that encountered an error.
         stage_id: StageId,
     },
+    /// Emitted when a stage repeatedly failed to become ready for execution within the
+    /// pipeline's readiness timeout and the pipeline gave up the current run.
+    TimedOut {
+        /// The stage that timed out.
+        stage_id: StageId,
+    },
     /// Emitted when a stage was skipped due to it's run conditions not being met:
     ///
     /// - The stage might have progressed beyond the point of our target block

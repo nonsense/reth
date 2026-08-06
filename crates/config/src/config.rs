@@ -192,6 +192,18 @@ pub struct HeadersConfig {
     pub downloader_request_limit: u64,
     /// The maximum number of headers to download before committing progress to the database.
     pub commit_threshold: u64,
+    /// The time after which the header download is considered stalled if the downloader made
+    /// no progress while the headers stage is waiting on it.
+    ///
+    /// Default: 30 seconds
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            serialize_with = "humantime_serde::serialize",
+            deserialize_with = "humantime_serde::deserialize"
+        )
+    )]
+    pub stall_timeout: Duration,
 }
 
 impl Default for HeadersConfig {
@@ -202,6 +214,7 @@ impl Default for HeadersConfig {
             downloader_max_concurrent_requests: 100,
             downloader_min_concurrent_requests: 5,
             downloader_max_buffered_responses: 100,
+            stall_timeout: Duration::from_secs(30),
         }
     }
 }

@@ -83,6 +83,10 @@ downloader_request_limit = 1000
 # Lower thresholds correspond to more frequent disk I/O (writes),
 # but lowers memory usage
 commit_threshold = 10000
+# The time after which the header download is considered stalled if it made no
+# progress, causing the headers stage to fail with a recoverable error instead
+# of waiting forever, e.g. when no connected peer can serve the requested range.
+stall_timeout = "30s"
 ```
 
 ### `bodies`

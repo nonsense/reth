@@ -254,7 +254,10 @@ where
         HeaderStage<P, H>: Stage<Provider>,
     {
         StageSetBuilder::default()
-            .add_stage(HeaderStage::new(provider, header_downloader, tip, stages_config.etl))
+            .add_stage(
+                HeaderStage::new(provider, header_downloader, tip, stages_config.etl.clone())
+                    .with_stall_timeout(stages_config.headers.stall_timeout),
+            )
             .add_stage(bodies)
     }
 }
@@ -278,12 +281,15 @@ where
         }
 
         builder
-            .add_stage(HeaderStage::new(
-                self.provider,
-                self.header_downloader,
-                self.tip,
-                self.stages_config.etl.clone(),
-            ))
+            .add_stage(
+                HeaderStage::new(
+                    self.provider,
+                    self.header_downloader,
+                    self.tip,
+                    self.stages_config.etl.clone(),
+                )
+                .with_stall_timeout(self.stages_config.headers.stall_timeout),
+            )
             .add_stage(BodyStage::new(self.body_downloader))
     }
 }

@@ -196,13 +196,16 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                     };
                     let (_, rx) = watch::channel(tip.hash_slow());
                     (
-                        Box::new(HeaderStage::new(
-                            provider_factory.clone(),
-                            ReverseHeadersDownloaderBuilder::new(config.stages.headers)
-                                .build(fetch_client, consensus.clone()),
-                            rx,
-                            etl_config,
-                        )),
+                        Box::new(
+                            HeaderStage::new(
+                                provider_factory.clone(),
+                                ReverseHeadersDownloaderBuilder::new(config.stages.headers)
+                                    .build(fetch_client, consensus.clone()),
+                                rx,
+                                etl_config,
+                            )
+                            .with_stall_timeout(config.stages.headers.stall_timeout),
+                        ),
                         None,
                     )
                 }

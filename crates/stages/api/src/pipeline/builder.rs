@@ -1,7 +1,11 @@
-use crate::{pipeline::BoxedStage, MetricEventsSender, Pipeline, Stage, StageId, StageSet};
+use crate::{
+    pipeline::{BoxedStage, DEFAULT_EXECUTE_READY_TIMEOUT},
+    MetricEventsSender, Pipeline, Stage, StageId, StageSet,
+};
 use alloy_primitives::{BlockNumber, B256};
 use reth_provider::{providers::ProviderNodeTypes, DatabaseProviderFactory, ProviderFactory};
 use reth_static_file::StaticFileProducer;
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// Builds a [`Pipeline`].
@@ -15,6 +19,7 @@ pub struct PipelineBuilder<Provider> {
     tip_tx: Option<watch::Sender<B256>>,
     metrics_tx: Option<MetricEventsSender>,
     fail_on_unwind: bool,
+    execute_ready_timeout: Duration,
 }
 
 impl<Provider> PipelineBuilder<Provider> {
@@ -67,6 +72,14 @@ impl<Provider> PipelineBuilder<Provider> {
         self
     }
 
+    /// Set the total time budget a stage is given to keep failing [`Stage::execute_ready`]
+    /// before the pipeline gives up the current run with
+    /// [`ControlFlow::NoProgress`](crate::ControlFlow::NoProgress).
+    pub const fn with_execute_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.execute_ready_timeout = timeout;
+        self
+    }
+
     /// Builds the final [`Pipeline`] using the given database.
     pub fn build<N>(
         self,
@@ -77,7 +90,8 @@ impl<Provider> PipelineBuilder<Provider> {
         N: ProviderNodeTypes,
         ProviderFactory<N>: DatabaseProviderFactory<ProviderRW = Provider>,
     {
-        let Self { stages, max_block, tip_tx, metrics_tx, fail_on_unwind } = self;
+        let Self { stages, max_block, tip_tx, metrics_tx, fail_on_unwind, execute_ready_timeout } =
+            self;
         Pipeline {
             provider_factory,
             stages,
@@ -90,6 +104,7 @@ impl<Provider> PipelineBuilder<Provider> {
             fail_on_unwind,
             last_detached_head_unwind_target: None,
             detached_head_attempts: 0,
+            execute_ready_timeout,
         }
     }
 }
@@ -102,6 +117,7 @@ impl<Provider> Default for PipelineBuilder<Provider> {
             tip_tx: None,
             metrics_tx: None,
             fail_on_unwind: false,
+            execute_ready_timeout: DEFAULT_EXECUTE_READY_TIMEOUT,
         }
     }
 }

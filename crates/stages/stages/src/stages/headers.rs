@@ -25,10 +25,19 @@ use reth_stages_api::{
     StageCheckpoint, StageError, StageId, UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use std::task::{ready, Context, Poll};
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::sync::watch;
 use tracing::*;
+
+/// Default duration after which the header download is considered stalled if the downloader
+/// yielded no headers while the stage is waiting on it.
+pub const DEFAULT_HEADER_DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The headers stage.
 ///
@@ -59,6 +68,15 @@ pub struct HeaderStage<Provider, Downloader: HeaderDownloader> {
     header_collector: Collector<BlockNumber, Bytes>,
     /// Returns true if the ETL collector has all necessary headers to fill the gap.
     is_etl_ready: bool,
+    /// Duration after which the download is considered stalled if the downloader yielded no
+    /// headers while the stage is waiting on it.
+    stall_timeout: Duration,
+    /// Deadline armed while the downloader is pending; reset whenever it yields headers.
+    ///
+    /// When it elapses the stage fails with a recoverable [`StageError::Stalled`] instead of
+    /// waiting forever on a download that cannot complete, e.g. because no connected peer can
+    /// serve the requested range.
+    stall_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 // === impl HeaderStage ===
@@ -82,7 +100,16 @@ where
             hash_collector: Collector::new(etl_config.file_size / 2, etl_config.dir.clone()),
             header_collector: Collector::new(etl_config.file_size / 2, etl_config.dir),
             is_etl_ready: false,
+            stall_timeout: DEFAULT_HEADER_DOWNLOAD_STALL_TIMEOUT,
+            stall_deadline: None,
         }
+    }
+
+    /// Sets the duration after which the download is considered stalled if the downloader
+    /// yielded no headers while the stage is waiting on it.
+    pub const fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
+        self
     }
 
     /// Clear all ETL state. Called on error paths to prevent buffer pollution on retry.
@@ -91,6 +118,7 @@ where
         self.hash_collector.clear();
         self.header_collector.clear();
         self.is_etl_ready = false;
+        self.stall_deadline = None;
     }
 
     /// Write downloaded headers to storage from ETL.
@@ -232,14 +260,20 @@ where
 
         // let the downloader know what to sync
         if self.sync_gap != Some(gap.clone()) {
+            // discard any headers collected for a previous gap, e.g. by an attempt that stalled,
+            // so ranges of different targets are never mixed in the ETL collectors
+            self.clear_etl_state();
             self.sync_gap = Some(gap.clone());
             self.downloader.update_sync_gap(gap.local_head, gap.target);
         }
 
         // We only want to stop once we have all the headers on ETL filespace (disk).
         loop {
-            match ready!(self.downloader.poll_next_unpin(cx)) {
-                Some(Ok(headers)) => {
+            match self.downloader.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(headers))) => {
+                    // the downloader is making progress, so reset the stall deadline
+                    self.stall_deadline = None;
+
                     info!(target: "sync::stages::headers", total = headers.len(), from_block = headers.first().map(|h| h.number()), to_block = headers.last().map(|h| h.number()), "Received headers");
                     for header in headers {
                         let header_number = header.number();
@@ -256,7 +290,11 @@ where
                         }
                     }
                 }
-                Some(Err(HeadersDownloaderError::DetachedHead { local_head, header, error })) => {
+                Poll::Ready(Some(Err(HeadersDownloaderError::DetachedHead {
+                    local_head,
+                    header,
+                    error,
+                }))) => {
                     error!(target: "sync::stages::headers", %error, "Cannot attach header to head");
                     self.clear_etl_state();
                     return Poll::Ready(Err(StageError::DetachedHead {
@@ -265,9 +303,33 @@ where
                         error,
                     }))
                 }
-                None => {
+                Poll::Ready(None) => {
                     self.clear_etl_state();
                     return Poll::Ready(Err(StageError::ChannelClosed))
+                }
+                Poll::Pending => {
+                    // The downloader has nothing to yield. Arm the stall deadline so a download
+                    // that cannot complete - e.g. because no connected peer can serve the
+                    // requested range - fails loud and recoverable instead of pending forever.
+                    let stall_deadline = self
+                        .stall_deadline
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.stall_timeout)));
+                    if stall_deadline.as_mut().poll(cx).is_ready() {
+                        warn!(
+                            target: "sync::stages::headers",
+                            stall_timeout = ?self.stall_timeout,
+                            ?tip,
+                            "Header download made no progress, aborting stage execution"
+                        );
+                        // keep the ETL and downloader state intact: a retry with an unchanged
+                        // sync gap resumes the download where it left off
+                        self.stall_deadline = None;
+                        return Poll::Ready(Err(StageError::Stalled(format!(
+                            "header download made no progress for {:?}",
+                            self.stall_timeout
+                        ))))
+                    }
+                    return Poll::Pending
                 }
             }
         }
@@ -388,14 +450,32 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::{
-        stage_test_suite, ExecuteStageTestRunner, StageTestRunner, UnwindStageTestRunner,
+        stage_test_suite, ExecuteStageTestRunner, StageTestRunner, TestStageDB,
+        UnwindStageTestRunner,
     };
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
-    use reth_provider::{DatabaseProviderFactory, ProviderFactory, StaticFileProviderFactory};
+    use reth_consensus::test_utils::TestConsensus;
+    use reth_db::{test_utils::TempDatabase, Database, DatabaseEnv};
+    use reth_downloaders::headers::reverse_headers::ReverseHeadersDownloaderBuilder;
+    use reth_network_p2p::{
+        download::DownloadClient,
+        error::PeerRequestResult,
+        headers::client::{HeadersClient, HeadersRequest},
+        priority::Priority,
+        test_utils::TestHeadersClient,
+    };
+    use reth_network_peers::PeerId;
+    use reth_provider::{
+        test_utils::MockNodeTypesWithDB, DatabaseProvider, DatabaseProviderFactory,
+        ProviderFactory, StaticFileProviderFactory,
+    };
     use reth_stages_api::StageUnitCheckpoint;
     use reth_testing_utils::generators::{self, random_header, random_header_range};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use test_runner::HeadersTestRunner;
 
     mod test_runner {
@@ -675,5 +755,159 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "validation failed");
         assert!(runner.stage().hash_collector.is_empty());
         assert!(runner.stage().header_collector.is_empty());
+    }
+
+    /// A headers client that never completes requests, simulating a network where no peer can
+    /// serve the requested range.
+    #[derive(Debug, Default, Clone)]
+    struct PendingHeadersClient;
+
+    impl DownloadClient for PendingHeadersClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {}
+
+        fn num_connected_peers(&self) -> usize {
+            0
+        }
+    }
+
+    impl HeadersClient for PendingHeadersClient {
+        type Header = alloy_consensus::Header;
+        type Output = Pin<
+            Box<
+                dyn std::future::Future<Output = PeerRequestResult<Vec<alloy_consensus::Header>>>
+                    + Send
+                    + Sync,
+            >,
+        >;
+
+        fn get_headers_with_priority(
+            &self,
+            _request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A download that makes no progress must surface a recoverable error within the stall
+    /// timeout instead of pending forever.
+    #[tokio::test]
+    async fn poll_execute_ready_stalls_on_no_download_progress() {
+        let db = TestStageDB::default();
+        let head = random_header(&mut generators::rng(), 0, None);
+        db.insert_headers(std::iter::once(&head)).unwrap();
+
+        let (_tip_tx, tip_rx) = watch::channel(B256::random());
+        let downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(Arc::new(PendingHeadersClient), Arc::new(TestConsensus::default()));
+        let mut stage =
+            HeaderStage::new(db.factory.clone(), downloader, tip_rx, EtlConfig::default())
+                .with_stall_timeout(Duration::from_millis(100));
+        let stage: &mut dyn Stage<
+            DatabaseProvider<<TempDatabase<DatabaseEnv> as Database>::TXMut, MockNodeTypesWithDB>,
+        > = &mut stage;
+
+        let input = ExecInput { target: Some(1000), checkpoint: None };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            std::future::poll_fn(|cx| stage.poll_execute_ready(cx, input)),
+        )
+        .await
+        .expect("stage must fail fast instead of waiting on the download forever");
+        assert_matches!(result, Err(StageError::Stalled(_)));
+    }
+
+    /// A headers client that keeps requests pending until it is opened.
+    #[derive(Debug, Default, Clone)]
+    struct GatedHeadersClient {
+        inner: TestHeadersClient,
+        is_open: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl GatedHeadersClient {
+        /// Allows all pending and future requests to be served.
+        fn open(&self) {
+            self.is_open.store(true, Ordering::Relaxed);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl DownloadClient for GatedHeadersClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {}
+
+        fn num_connected_peers(&self) -> usize {
+            1
+        }
+    }
+
+    impl HeadersClient for GatedHeadersClient {
+        type Header = alloy_consensus::Header;
+        type Output = Pin<
+            Box<
+                dyn std::future::Future<Output = PeerRequestResult<Vec<alloy_consensus::Header>>>
+                    + Send
+                    + Sync,
+            >,
+        >;
+
+        fn get_headers_with_priority(
+            &self,
+            request: HeadersRequest,
+            priority: Priority,
+        ) -> Self::Output {
+            let this = self.clone();
+            Box::pin(async move {
+                while !this.is_open.load(Ordering::Relaxed) {
+                    this.notify.notified().await;
+                }
+                this.inner.get_headers_with_priority(request, priority).await
+            })
+        }
+    }
+
+    /// A retry after a stall resumes the download of the unchanged sync gap instead of
+    /// restarting it.
+    #[tokio::test]
+    async fn poll_execute_ready_resumes_after_stall() {
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+        let head = random_header(&mut rng, 0, None);
+        db.insert_headers(std::iter::once(&head)).unwrap();
+        let headers = random_header_range(&mut rng, 1..11, head.hash());
+        let tip = headers.last().unwrap();
+
+        // the client has the headers but cannot serve them until it is opened
+        let client = GatedHeadersClient::default();
+        client.inner.extend(headers.iter().rev().map(|h| h.clone_header())).await;
+
+        let (_tip_tx, tip_rx) = watch::channel(tip.hash());
+        let downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(Arc::new(client.clone()), Arc::new(TestConsensus::default()));
+        let mut stage =
+            HeaderStage::new(db.factory.clone(), downloader, tip_rx, EtlConfig::default())
+                .with_stall_timeout(Duration::from_millis(100));
+        let stage: &mut dyn Stage<
+            DatabaseProvider<<TempDatabase<DatabaseEnv> as Database>::TXMut, MockNodeTypesWithDB>,
+        > = &mut stage;
+        let input = ExecInput { target: Some(10), checkpoint: None };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            std::future::poll_fn(|cx| stage.poll_execute_ready(cx, input)),
+        )
+        .await
+        .expect("stage must fail fast instead of waiting on the download forever");
+        assert_matches!(result, Err(StageError::Stalled(_)));
+
+        // serve the headers: the retry must resume the download and become ready
+        client.open();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            std::future::poll_fn(|cx| stage.poll_execute_ready(cx, input)),
+        )
+        .await
+        .expect("stage must become ready once the download can complete");
+        assert_matches!(result, Ok(()));
     }
 }

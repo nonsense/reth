@@ -34,6 +34,10 @@ use progress::*;
 use reth_errors::RethResult;
 pub use set::*;
 
+/// Default total time budget a stage is given to keep failing [`Stage::execute_ready`] before
+/// the pipeline gives up the current run with [`ControlFlow::NoProgress`].
+pub const DEFAULT_EXECUTE_READY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// A container for a queued stage.
 pub(crate) type BoxedStage<DB> = Box<dyn Stage<DB>>;
 
@@ -92,6 +96,14 @@ pub struct Pipeline<N: ProviderNodeTypes> {
     /// Number of consecutive unwind attempts due to [`StageError::DetachedHead`] for the current
     /// fork.
     detached_head_attempts: u64,
+    /// Total time budget a stage is given to keep failing [`Stage::execute_ready`] before the
+    /// pipeline gives up on it for the current run with [`ControlFlow::NoProgress`].
+    ///
+    /// This bounds how long the pipeline retries a stage that cannot become ready, e.g. the
+    /// headers stage waiting on a download no peer can serve, so control returns to the caller
+    /// instead of retrying a stale target forever. It only counts consecutive readiness
+    /// failures, so slow but progressing stages are not affected.
+    execute_ready_timeout: Duration,
 }
 
 impl<N: ProviderNodeTypes> Pipeline<N> {
@@ -439,6 +451,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let mut made_progress = false;
         let target = self.max_block.or(previous_stage);
 
+        // The deadline for the current streak of `execute_ready` failures. It is armed on the
+        // first failure and cleared once the stage becomes ready, so it only cuts the retry
+        // loop of a stage that keeps failing readiness and never a long, healthy readiness
+        // wait, e.g. a large header download.
+        let mut ready_deadline: Option<Instant> = None;
+
         loop {
             let prev_checkpoint = self.provider_factory.get_stage_checkpoint(stage_id)?;
 
@@ -477,9 +495,32 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 self.event_sender.notify(PipelineEvent::Error { stage_id });
                 match self.on_stage_error(stage_id, prev_checkpoint, err)? {
                     Some(ctrl) => return Ok(ctrl),
-                    None => continue,
+                    None => {
+                        if ready_deadline.is_none() {
+                            // a `checked_add` overflow means the timeout is effectively
+                            // unbounded, so the deadline stays unarmed
+                            ready_deadline = Instant::now().checked_add(self.execute_ready_timeout);
+                        }
+                        if ready_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            error!(
+                                target: "sync::pipeline",
+                                stage = %stage_id,
+                                timeout = ?self.execute_ready_timeout,
+                                "Stage kept failing to become ready within the timeout, giving up on it for this pipeline run"
+                            );
+                            self.event_sender.notify(PipelineEvent::TimedOut { stage_id });
+                            return Ok(ControlFlow::NoProgress {
+                                block_number: prev_checkpoint
+                                    .map(|checkpoint| checkpoint.block_number),
+                            })
+                        }
+                        continue
+                    }
                 };
             }
+
+            // the stage became ready, so end any failure streak
+            ready_deadline = None;
 
             let stage_started_at = Instant::now();
             let provider_rw = self.provider_factory.database_provider_rw()?;
@@ -788,6 +829,43 @@ mod tests {
 
         assert_eq!(post_execute_commit_counter_b.load(Ordering::Relaxed), 1);
         assert_eq!(post_unwind_commit_counter_b.load(Ordering::Relaxed), 0);
+    }
+
+    /// Gives up the pipeline run when a stage keeps stalling beyond the readiness timeout,
+    /// returning control to the caller instead of retrying the stage forever.
+    #[tokio::test]
+    async fn pipeline_gives_up_run_on_stalled_stage() {
+        let provider_factory = create_test_provider_factory();
+
+        let stage = TestStage::new(StageId::Other("A"))
+            .add_ready(Err(StageError::Stalled("download made no progress".to_owned())));
+
+        let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .add_stage(stage)
+            .with_execute_ready_timeout(Duration::ZERO)
+            .build(
+                provider_factory.clone(),
+                StaticFileProducer::new(provider_factory.clone(), PruneModes::default()),
+            );
+        let events = pipeline.events();
+
+        let result = pipeline.run_loop().await.unwrap();
+        assert_eq!(result, ControlFlow::NoProgress { block_number: None });
+        drop(pipeline);
+
+        assert_eq!(
+            events.collect::<Vec<PipelineEvent>>().await,
+            vec![
+                PipelineEvent::Prepare {
+                    pipeline_stages_progress: PipelineStagesProgress { current: 1, total: 1 },
+                    stage_id: StageId::Other("A"),
+                    checkpoint: None,
+                    target: None,
+                },
+                PipelineEvent::Error { stage_id: StageId::Other("A") },
+                PipelineEvent::TimedOut { stage_id: StageId::Other("A") },
+            ]
+        );
     }
 
     /// Unwinds a simple pipeline.

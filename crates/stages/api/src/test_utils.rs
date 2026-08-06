@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    task::{Context, Poll},
 };
 
 /// A test stage that can be used for testing.
@@ -15,6 +16,7 @@ use std::{
 #[derive(Debug)]
 pub struct TestStage {
     id: StageId,
+    ready_outcomes: VecDeque<Result<(), StageError>>,
     exec_outputs: VecDeque<Result<ExecOutput, StageError>>,
     unwind_outputs: VecDeque<Result<UnwindOutput, StageError>>,
     post_execute_commit_counter: Arc<AtomicUsize>,
@@ -25,6 +27,7 @@ impl TestStage {
     pub fn new(id: StageId) -> Self {
         Self {
             id,
+            ready_outcomes: VecDeque::new(),
             exec_outputs: VecDeque::new(),
             unwind_outputs: VecDeque::new(),
             post_execute_commit_counter: Arc::new(AtomicUsize::new(0)),
@@ -50,6 +53,13 @@ impl TestStage {
         self
     }
 
+    /// Queues an outcome for [`Stage::poll_execute_ready`]. Once all queued outcomes are
+    /// consumed, the stage reports ready.
+    pub fn add_ready(mut self, outcome: Result<(), StageError>) -> Self {
+        self.ready_outcomes.push_back(outcome);
+        self
+    }
+
     pub fn add_unwind(mut self, output: Result<UnwindOutput, StageError>) -> Self {
         self.unwind_outputs.push_back(output);
         self
@@ -71,6 +81,14 @@ impl TestStage {
 impl<Provider> Stage<Provider> for TestStage {
     fn id(&self) -> StageId {
         self.id
+    }
+
+    fn poll_execute_ready(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _input: ExecInput,
+    ) -> Poll<Result<(), StageError>> {
+        Poll::Ready(self.ready_outcomes.pop_front().unwrap_or(Ok(())))
     }
 
     fn execute(&mut self, _: &Provider, _input: ExecInput) -> Result<ExecOutput, StageError> {
