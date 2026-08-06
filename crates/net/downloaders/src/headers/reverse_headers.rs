@@ -539,7 +539,17 @@ where
     fn penalize_peer(&self, peer_id: Option<PeerId>, error: &DownloadError) {
         // Penalize the peer for bad response
         if let Some(peer_id) = peer_id {
-            trace!(target: "downloaders::headers", ?peer_id, %error, "Penalizing peer");
+            if matches!(error, DownloadError::EmptyResponse) {
+                // An empty response is the protocol-correct answer of a peer that does not have
+                // the requested range and must not accrue ban-worthy reputation: if no peer can
+                // serve the range yet (e.g. all peers are equally out of sync), banning honest
+                // peers guarantees the download can never complete. The fetcher already
+                // deprioritizes peers whose last response was unsatisfactory when picking a peer
+                // for the resubmitted request.
+                debug!(target: "downloaders::headers", ?peer_id, %error, "Peer unable to serve requested headers");
+                return
+            }
+            debug!(target: "downloaders::headers", ?peer_id, %error, "Penalizing peer");
             self.client.report_bad_message(peer_id);
         }
     }
@@ -1251,7 +1261,15 @@ mod tests {
     use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
     use assert_matches::assert_matches;
     use reth_consensus::test_utils::TestConsensus;
-    use reth_network_p2p::test_utils::TestHeadersClient;
+    use reth_network_p2p::{download::DownloadClient, test_utils::TestHeadersClient};
+    use reth_network_peers::WithPeerId;
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+            Mutex,
+        },
+    };
 
     /// Tests that `replace_number` works the same way as `Option::replace`
     #[test]
@@ -1546,5 +1564,145 @@ mod tests {
         assert_eq!(headers.capacity(), headers.len());
 
         assert!(downloader.next().await.is_none());
+    }
+
+    /// A client that serves a scripted sequence of responses, pends once the script is
+    /// exhausted, and counts how often it was reported for a bad message.
+    #[derive(Clone, Debug)]
+    struct ScriptedHeadersClient {
+        responses: Arc<Mutex<VecDeque<Vec<Header>>>>,
+        total_requests: Arc<AtomicU64>,
+        bad_messages: Arc<AtomicU64>,
+    }
+
+    impl ScriptedHeadersClient {
+        fn new(responses: Vec<Vec<Header>>) -> Self {
+            Self {
+                responses: Arc::new(Mutex::new(responses.into())),
+                total_requests: Arc::new(AtomicU64::new(0)),
+                bad_messages: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn total_requests(&self) -> u64 {
+            self.total_requests.load(AtomicOrdering::Relaxed)
+        }
+
+        fn bad_messages(&self) -> u64 {
+            self.bad_messages.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    impl DownloadClient for ScriptedHeadersClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {
+            self.bad_messages.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+
+        fn num_connected_peers(&self) -> usize {
+            1
+        }
+    }
+
+    impl HeadersClient for ScriptedHeadersClient {
+        type Header = Header;
+        type Output = Pin<Box<dyn Future<Output = PeerRequestResult<Vec<Header>>> + Send + Sync>>;
+
+        fn get_headers_with_priority(
+            &self,
+            _request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            self.total_requests.fetch_add(1, AtomicOrdering::Relaxed);
+            let next = self.responses.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(headers) => Ok(WithPeerId::from((PeerId::default(), headers))),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    /// Polls the downloader once without awaiting its next item.
+    async fn poll_downloader_once<S: Stream + Unpin>(downloader: &mut S) {
+        std::future::poll_fn(|cx| {
+            let _ = Pin::new(&mut *downloader).poll_next(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    /// Empty responses are the protocol-correct answer of peers that do not have the requested
+    /// range and must not be reported as bad messages, which would otherwise ban the entire
+    /// honest peer set whenever no peer can serve the range yet.
+    #[tokio::test]
+    async fn empty_responses_are_not_penalized() {
+        reth_tracing::init_test_tracing();
+
+        const EMPTY_RESPONSES: usize = 10;
+
+        let p3 = SealedHeader::default();
+        let p2 = child_header(&p3);
+        let p1 = child_header(&p2);
+        let p0 = child_header(&p1);
+
+        // a valid sync target response followed by only empty responses for the range request
+        let mut responses = vec![vec![p0.as_ref().clone()]];
+        responses.extend(std::iter::repeat_n(Vec::new(), EMPTY_RESPONSES));
+        let client = Arc::new(ScriptedHeadersClient::new(responses));
+
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .stream_batch_size(3)
+            .request_limit(3)
+            .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
+        downloader.update_local_head(p3);
+        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+
+        // drive the downloader until every scripted empty response has been consumed and the
+        // failed request resubmitted
+        let expected_requests = 2 + EMPTY_RESPONSES as u64;
+        for _ in 0..100 {
+            if client.total_requests() >= expected_requests {
+                break
+            }
+            poll_downloader_once(&mut downloader).await;
+        }
+
+        assert_eq!(client.total_requests(), expected_requests);
+        assert_eq!(client.bad_messages(), 0);
+    }
+
+    /// A malformed response (wrong start block) is still reported as a bad message.
+    #[tokio::test]
+    async fn malformed_responses_are_penalized() {
+        reth_tracing::init_test_tracing();
+
+        let p3 = SealedHeader::default();
+        let p2 = child_header(&p3);
+        let p1 = child_header(&p2);
+        let p0 = child_header(&p1);
+
+        // a valid sync target response, then a response that starts at the wrong block: the
+        // range request asks for blocks 2 and 1 but the response starts at block 1
+        let client = Arc::new(ScriptedHeadersClient::new(vec![
+            vec![p0.as_ref().clone()],
+            vec![p2.as_ref().clone(), p3.as_ref().clone()],
+        ]));
+
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .stream_batch_size(3)
+            .request_limit(3)
+            .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
+        downloader.update_local_head(p3);
+        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+
+        for _ in 0..100 {
+            if client.bad_messages() > 0 {
+                break
+            }
+            poll_downloader_once(&mut downloader).await;
+        }
+
+        assert_eq!(client.bad_messages(), 1);
     }
 }
